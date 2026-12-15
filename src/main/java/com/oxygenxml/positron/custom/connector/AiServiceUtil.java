@@ -20,9 +20,12 @@ import java.net.InetSocketAddress;
 import java.net.Proxy;
 import java.net.UnknownHostException;
 import java.util.Optional;
-import java.util.concurrent.Executors;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Flow;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.SubmissionPublisher;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 import org.apache.http.HttpStatus;
 import org.slf4j.Logger;
@@ -58,6 +61,16 @@ public class AiServiceUtil {
   private static final ObjectMapper mapper =  new ObjectMapper();
   
   /**
+   * The name of the thread that delivers the streamed chunks to the subscribers.
+   */
+  static final String DELIVERY_THREAD_NAME = "Custom AI stream delivery";
+
+  /**
+   * Idle time after which the delivery thread stops, in milliseconds.
+   */
+  private static final long DELIVERY_KEEP_ALIVE_MILLIS = 5000;
+  
+  /**
    * Constructor.
    *
    * @throws UnsupportedOperationException when invoked.
@@ -76,10 +89,43 @@ public class AiServiceUtil {
    * @param cl      Class of type T to return
    */
   public static <T> Flow.Publisher<T> streamFlow(Call<ResponseBody> apiCall, Class<T> cl) {
+    return streamFlow(apiCall, cl, DELIVERY_KEEP_ALIVE_MILLIS);
+  }
+
+  /**
+   * Same as {@link #streamFlow(Call, Class)}, with the given idle time of the delivery thread.
+   *
+   * @param apiCall         The api call
+   * @param cl              Class of type T to return
+   * @param keepAliveMillis Idle time after which the delivery thread stops, in milliseconds.
+   */
+  static <T> Flow.Publisher<T> streamFlow(Call<ResponseBody> apiCall, Class<T> cl, long keepAliveMillis) {
     SubmissionPublisher<T> submissionPublisher = new SubmissionPublisher<>(
-        Executors.newFixedThreadPool(1), Flow.defaultBufferSize());
+        newDeliveryExecutor(keepAliveMillis), Flow.defaultBufferSize());
     apiCall.enqueue(new ResponseBodyCallback<>(submissionPublisher, cl));
     return submissionPublisher;
+  }
+
+  /**
+   * Creates the executor that delivers the streamed chunks to the subscribers.
+   * <p>
+   * Each stream gets its own single daemon thread, which stops by itself when idle. The
+   * executor is not shut down on purpose: the publisher still delivers the completion or the error
+   * after it was closed, and a shut down executor would reject that delivery.
+   * </p>
+   *
+   * @param keepAliveMillis Idle time after which its thread stops, in milliseconds.
+   * @return An executor with a single daemon thread, which stops when idle.
+   */
+  private static ExecutorService newDeliveryExecutor(long keepAliveMillis) {
+    ThreadPoolExecutor executor = new ThreadPoolExecutor(1, 1, keepAliveMillis, TimeUnit.MILLISECONDS,
+        new LinkedBlockingQueue<>(), task -> {
+          Thread thread = new Thread(task, DELIVERY_THREAD_NAME);
+          thread.setDaemon(true);
+          return thread;
+        });
+    executor.allowCoreThreadTimeOut(true);
+    return executor;
   }
   
   
